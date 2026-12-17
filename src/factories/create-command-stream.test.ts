@@ -1,4 +1,7 @@
-import { createCommandStream } from './create-command-stream'
+import {
+  CommandStreamTimeoutError,
+  createCommandStream,
+} from './create-command-stream'
 import { createObservable } from './observable'
 import { createStore, resetStore } from '../store/create-store'
 
@@ -341,6 +344,191 @@ describe('createCommandStream', () => {
       const [data] = await first
       expect(data).toBe('first')
       expect(command.isInFlight()).toBe(false)
+    })
+  })
+
+  describe('timeout', () => {
+    const hold = (options?: { singleFlight?: boolean; timeoutMs?: number }) => {
+      const waiters: Array<() => void> = []
+      const command = createCommandStream<string, string>(({ $ }) => {
+        return $.streamAsync(async (value) => {
+          await new Promise<void>((resolve) => {
+            waiters.push(resolve)
+          })
+          return value
+        }) as any
+      }, options)
+      return {
+        command,
+        release: () => {
+          waiters.splice(0).forEach((resolve) => resolve())
+        },
+      }
+    }
+
+    const flush = async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+
+    const expectFollowUp = async (
+      command: ReturnType<typeof hold>['command'],
+      release: () => void,
+    ) => {
+      const nextRun = command('next')
+      release()
+      const [next, nextError] = await nextRun
+      expect(next).toBe('next')
+      expect(nextError).toBeUndefined()
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers()
+    })
+
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    it('resolves with CommandStreamTimeoutError and clears the flight', async () => {
+      const { command } = hold({ timeoutMs: 1000 })
+      const pending = command('late')
+
+      await jest.advanceTimersByTimeAsync(1000)
+
+      const [data, error] = await pending
+      expect(data).toBeUndefined()
+      expect(error).toBeInstanceOf(CommandStreamTimeoutError)
+      expect((error as CommandStreamTimeoutError).timeoutMs).toBe(1000)
+      expect(command.isInFlight()).toBe(false)
+    })
+
+    it('lets a call override the stream timeout', async () => {
+      const { command } = hold({ timeoutMs: 1000 })
+      const pending = command('late', { timeoutMs: 30 })
+
+      await jest.advanceTimersByTimeAsync(30)
+
+      const [, error] = await pending
+      expect(error).toBeInstanceOf(CommandStreamTimeoutError)
+      expect((error as CommandStreamTimeoutError).timeoutMs).toBe(30)
+    })
+
+    it('does not time out when neither the stream nor the call sets one', async () => {
+      const { command, release } = hold()
+
+      const pending = command('stays')
+      await jest.advanceTimersByTimeAsync(5000)
+      expect(command.isInFlight()).toBe(true)
+
+      release()
+      const [data, error] = await pending
+      expect(data).toBe('stays')
+      expect(error).toBeUndefined()
+    })
+
+    it('does not time out for zero or a non-finite override', async () => {
+      const { command, release } = hold({ timeoutMs: 1000 })
+      const pending = command('stays', { timeoutMs: 0 })
+
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(command.isInFlight()).toBe(true)
+
+      release()
+      const [data, error] = await pending
+      expect(data).toBe('stays')
+      expect(error).toBeUndefined()
+
+      const infinite = command('again', {
+        timeoutMs: Number.POSITIVE_INFINITY,
+      })
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(command.isInFlight()).toBe(true)
+      release()
+      const [again, againError] = await infinite
+      expect(again).toBe('again')
+      expect(againError).toBeUndefined()
+    })
+
+    it('does not call onError when the flight times out', async () => {
+      const onError = jest.fn()
+      const command = createCommandStream<string, string>(
+        ({ $ }) => {
+          return $.streamAsync(async (value) => {
+            await new Promise<void>(() => undefined)
+            return value
+          }) as any
+        },
+        { timeoutMs: 1000, onError },
+      )
+
+      const pending = command('late')
+      await jest.advanceTimersByTimeAsync(1000)
+      const [, error] = await pending
+      expect(error).toBeInstanceOf(CommandStreamTimeoutError)
+      expect(onError).not.toHaveBeenCalled()
+    })
+
+    it('keeps a timed-out result when the underlying work later succeeds', async () => {
+      const { command, release } = hold({ timeoutMs: 1000 })
+      const pending = command('late')
+
+      await jest.advanceTimersByTimeAsync(1000)
+      const [data, error] = await pending
+      expect(error).toBeInstanceOf(CommandStreamTimeoutError)
+      expect(data).toBeUndefined()
+
+      release()
+      await flush()
+
+      await expectFollowUp(command, release)
+    })
+
+    it('runs the next flight while the timed-out work is still going', async () => {
+      const { command, release } = hold({ timeoutMs: 1000 })
+      const first = command('first')
+
+      await jest.advanceTimersByTimeAsync(1000)
+      const [, error] = await first
+      expect(error).toBeInstanceOf(CommandStreamTimeoutError)
+      expect(command.isInFlight()).toBe(false)
+
+      const next = command('next')
+      expect(command.isInFlight()).toBe(true)
+
+      release()
+      await flush()
+      await jest.advanceTimersByTimeAsync(1000)
+
+      const [data, nextError] = await next
+      expect(data).toBe('next')
+      expect(nextError).toBeUndefined()
+    })
+
+    it('shares the first flight timer when singleFlight joins', async () => {
+      const { command, release } = hold({
+        singleFlight: true,
+        timeoutMs: 1000,
+      })
+
+      const first = command('first')
+      const second = command('second', { timeoutMs: 10 })
+      expect(second).toBe(first)
+
+      await jest.advanceTimersByTimeAsync(10)
+      expect(command.isInFlight()).toBe(true)
+
+      await jest.advanceTimersByTimeAsync(990)
+      const [, error] = await first
+      expect(error).toBeInstanceOf(CommandStreamTimeoutError)
+      expect((error as CommandStreamTimeoutError).timeoutMs).toBe(1000)
+      expect(command.isInFlight()).toBe(false)
+
+      release()
+      await flush()
+
+      await expectFollowUp(command, release)
     })
   })
 })

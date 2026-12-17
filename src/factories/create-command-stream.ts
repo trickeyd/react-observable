@@ -14,6 +14,34 @@ interface Props<NullableInferredReturnT> {
   onError?: (err: Error, stack?: ObservableStackItem[]) => void
   initialValue?: NullableInferredReturnT
   singleFlight?: boolean
+  /**
+   * Default timeout for this command, in milliseconds.
+   * Omit, zero, or a non-finite number for no timeout.
+   * Each timed call builds its own stream, so a timeout does not block the next call.
+   * The underlying work is left running. The promise resolves
+   * `[undefined, CommandStreamTimeoutError]` and `onError` is not called.
+   */
+  timeoutMs?: number
+}
+
+export type CommandRunOptions = {
+  /**
+   * Overrides the stream default for this flight.
+   * Omit to use the stream default. Zero or a non-finite number means no timeout.
+   * Ignored when this call joins an in-flight `singleFlight` command.
+   */
+  timeoutMs?: number
+}
+
+/** The command promise settled because this flight exceeded its timeout. */
+export class CommandStreamTimeoutError extends Error {
+  readonly timeoutMs: number
+
+  constructor(timeoutMs: number) {
+    super(`Command stream timed out after ${timeoutMs}ms`)
+    this.name = 'CommandStreamTimeoutError'
+    this.timeoutMs = timeoutMs
+  }
 }
 
 type ExecuteReturnType<NullableInferredT> =
@@ -36,10 +64,12 @@ export const createCommandStream = <
     onError,
     initialValue,
     singleFlight,
+    timeoutMs: defaultTimeoutMs,
   }: Props<InferNullable<ReturnT, IsNullable>> = {},
 ): {
   (
     payload?: InputT,
+    runOptions?: CommandRunOptions,
   ): Promise<ExecuteReturnType<InferNullable<ReturnT, IsNullable>>>
   exit$: Observable<InferNullable<ReturnT, IsNullable>>
   isInFlight: () => boolean
@@ -63,63 +93,116 @@ export const createCommandStream = <
     null
   let flightCount = 0
 
-  const initialiseStream = (store: Safe<Store>) => {
+  const activeTimeoutMs = (
+    timeoutMs: number | undefined,
+  ): number | undefined =>
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : undefined
+
+  const openPipeline = (
+    source$: Observable<InferNullable<InputT, true>>,
+    store: Safe<Store>,
+  ) => {
     const stream$: Observable<NullableInferredReturnT> = initialise({
-      $: entry$ as Observable<InputT>,
+      $: source$ as Observable<InputT>,
       store: store as Store,
     })
-    isInitialised.set(true)
-    stream$.subscribe(exit$.set, exit$.emitError, exit$.emitStreamHalted)
+    const unlink = stream$.subscribe(
+      exit$.set,
+      exit$.emitError,
+      exit$.emitStreamHalted,
+    )
+    return () => {
+      unlink()
+      stream$.cancelStream()
+    }
   }
 
   const execute = (
     payload?: InputT,
+    runOptions?: CommandRunOptions,
   ): Promise<ExecuteReturnType<NullableInferredReturnT>> => {
     if (singleFlight && inFlight) {
       return inFlight
     }
 
+    const timeoutMs = activeTimeoutMs(runOptions?.timeoutMs ?? defaultTimeoutMs)
+
     flightCount += 1
     const promise = new Promise<ExecuteReturnType<NullableInferredReturnT>>(
       (resolve) => {
-        const run = () => {
-          const executionId = uuid()
-          const entryEmitCount = entry$.getEmitCount()
+        let settled = false
+        let unsubscribe: (() => void) | undefined
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let releasePipeline: (() => void) | undefined
 
-          const unsubscribe = exit$.subscribe(
+        const settle = (result: ExecuteReturnType<NullableInferredReturnT>) => {
+          if (settled) {
+            return
+          }
+          settled = true
+          if (timer !== undefined) {
+            clearTimeout(timer)
+          }
+          unsubscribe?.()
+          releasePipeline?.()
+          resolve(result)
+        }
+
+        if (timeoutMs != null) {
+          timer = setTimeout(() => {
+            settle([undefined, new CommandStreamTimeoutError(timeoutMs)])
+          }, timeoutMs)
+        }
+
+        const run = (store: Safe<Store>) => {
+          const executionId = uuid()
+          const source$ =
+            timeoutMs != null
+              ? createObservable<InputT>({
+                  initialValue: undefined,
+                  emitWhenValuesAreEqual: true,
+                  name,
+                })
+              : entry$
+
+          if (timeoutMs != null) {
+            releasePipeline = openPipeline(source$, store)
+          } else if (!isInitialised.get()) {
+            openPipeline(entry$, store)
+            isInitialised.set(true)
+          }
+
+          const entryEmitCount = source$.getEmitCount()
+
+          const isThisFlight = (stack?: ObservableStackItem[]) =>
+            stack
+              ? getIsAppropriateStream(stack, executionId, entryEmitCount)
+              : false
+
+          unsubscribe = exit$.subscribe(
             (data, stack) => {
-              const isAppropriateStream = stack
-                ? getIsAppropriateStream(stack, executionId, entryEmitCount)
-                : false
-              if (isAppropriateStream) {
-                resolve([data as NullableInferredReturnT, undefined])
-                unsubscribe()
+              if (isThisFlight(stack)) {
+                settle([data as NullableInferredReturnT, undefined])
               }
             },
 
             (error, stack) => {
-              const isAppropriateStream = stack
-                ? getIsAppropriateStream(stack, executionId, entryEmitCount)
-                : false
-              if (isAppropriateStream) {
+              if (isThisFlight(stack)) {
                 onError && onError(error, stack)
-                resolve([undefined, error])
-                unsubscribe()
+                settle([undefined, error])
               }
             },
 
             (stack) => {
-              const isAppropriateStream = stack
-                ? getIsAppropriateStream(stack, executionId, entryEmitCount)
-                : false
-              if (isAppropriateStream) {
-                resolve([exit$.get() as NullableInferredReturnT, undefined])
-                unsubscribe()
+              if (isThisFlight(stack)) {
+                settle([exit$.get() as NullableInferredReturnT, undefined])
               }
             },
           )
 
-          entry$.set(payload, [
+          source$.set(payload, [
             {
               id: executionId,
               name: `createStream:${executionId}`,
@@ -129,18 +212,15 @@ export const createCommandStream = <
           ])
         }
 
-        if (!isInitialised.get()) {
-          if (!!store$.get()) {
-            initialiseStream(store$.get())
-            run()
-          } else {
-            store$.subscribeOnce((store: Safe<Store>) => {
-              initialiseStream(store)
-              run()
-            })
-          }
+        if (!!store$.get()) {
+          run(store$.get())
         } else {
-          run()
+          store$.subscribeOnce((store: Safe<Store>) => {
+            if (settled) {
+              return
+            }
+            run(store)
+          })
         }
       },
     )
